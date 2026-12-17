@@ -2,155 +2,130 @@ import asyncio
 import json
 import os
 import random
+import uuid
 import websockets
 
+CLIENTS = {}       # ws -> dict(id, room_id)
+WAITING_QUEUE = [] # lista di ws in attesa di match
+ROOMS = {}         # room_id -> dict(players=[ws_x, ws_o])
 
-class MatchmakingServer:
-    def __init__(self):
-        self.clients = {}       # ws -> {"id": str, "room_id": str | None}
-        self.queue = []         # lista di ws in attesa di incontro
-        self.rooms = {}         # room_id -> {"players": [ws_x, ws_o], "board": list}
-        self.used_ids = set()
 
-    def generate_unique_id(self):
-        while True:
-            pid = f"P-{random.randint(1000, 9999)}"
-            if pid not in self.used_ids:
-                self.used_ids.add(pid)
-                return pid
+def generate_player_id():
+    while True:
+        pid = f"P-{random.randint(1000, 9999)}"
+        if all(info.get("id") != pid for info in CLIENTS.values()):
+            return pid
 
-    async def send_json(self, ws, payload):
-        try:
-            await ws.send(json.dumps(payload))
-        except Exception:
-            pass
 
-    async def try_matchmake(self):
-        # Rimuove eventuali connessioni chiuse dalla coda
-        self.queue = [ws for ws in self.queue if not ws.closed]
+async def send_json(ws, payload):
+    try:
+        await ws.send(json.dumps(payload))
+    except Exception:
+        pass
 
-        while len(self.queue) >= 2:
-            ws_x = self.queue.pop(0)
-            ws_o = self.queue.pop(0)
 
-            if ws_x.closed:
-                if not ws_o.closed:
-                    self.queue.insert(0, ws_o)
+def cleanup_waiting(ws):
+    if ws in WAITING_QUEUE:
+        WAITING_QUEUE.remove(ws)
+
+
+async def cleanup_room(ws):
+    info = CLIENTS.get(ws)
+    if not info:
+        return
+    room_id = info.get("room_id")
+    info["room_id"] = None
+    if not room_id or room_id not in ROOMS:
+        return
+
+    room = ROOMS.pop(room_id)
+    for peer in room["players"]:
+        if peer != ws and peer in CLIENTS:
+            CLIENTS[peer]["room_id"] = None
+            await send_json(peer, {"type": "opponent_left"})
+
+
+async def try_matchmake():
+    # Pulisce eventuali socket chiusi dalla coda
+    WAITING_QUEUE[:] = [
+        ws for ws in WAITING_QUEUE
+        if ws in CLIENTS and getattr(ws, "open", True)
+    ]
+
+    while len(WAITING_QUEUE) >= 2:
+        ws1 = WAITING_QUEUE.pop(0)
+        ws2 = WAITING_QUEUE.pop(0)
+
+        if CLIENTS[ws1].get("room_id") or CLIENTS[ws2].get("room_id"):
+            continue
+
+        room_id = f"R-{uuid.uuid4().hex[:8]}"
+        ROOMS[room_id] = {"players": [ws1, ws2]}
+        CLIENTS[ws1]["room_id"] = room_id
+        CLIENTS[ws2]["room_id"] = room_id
+
+        p1_id = CLIENTS[ws1]["id"]
+        p2_id = CLIENTS[ws2]["id"]
+
+        await send_json(ws1, {
+            "type": "match_found",
+            "room_id": room_id,
+            "symbol": "X",
+            "opponent_id": p2_id,
+        })
+        await send_json(ws2, {
+            "type": "match_found",
+            "room_id": room_id,
+            "symbol": "O",
+            "opponent_id": p1_id,
+        })
+
+
+async def handle_client(ws):
+    player_id = generate_player_id()
+    CLIENTS[ws] = {"id": player_id, "room_id": None}
+    await send_json(ws, {"type": "welcome", "player_id": player_id})
+
+    try:
+        async for raw in ws:
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
                 continue
-            if ws_o.closed:
-                self.queue.insert(0, ws_x)
-                continue
 
-            room_id = f"R-{random.randint(10000, 99999)}"
-            self.rooms[room_id] = {
-                "players": [ws_x, ws_o],
-                "board": [" "] * 9
-            }
-            self.clients[ws_x]["room_id"] = room_id
-            self.clients[ws_o]["room_id"] = room_id
+            msg_type = data.get("type")
 
-            id_x = self.clients[ws_x]["id"]
-            id_o = self.clients[ws_o]["id"]
+            if msg_type == "find_match":
+                await cleanup_room(ws)
+                cleanup_waiting(ws)
+                WAITING_QUEUE.append(ws)
+                await send_json(ws, {"type": "queued"})
+                await try_matchmake()
 
-            await self.send_json(ws_x, {
-                "type": "match_found",
-                "room_id": room_id,
-                "symbol": "X",
-                "opponent_id": id_o
-            })
-            await self.send_json(ws_o, {
-                "type": "match_found",
-                "room_id": room_id,
-                "symbol": "O",
-                "opponent_id": id_x
-            })
+            elif msg_type == "move":
+                idx = data.get("index")
+                room_id = CLIENTS[ws].get("room_id")
+                if room_id and room_id in ROOMS and isinstance(idx, int) and 0 <= idx <= 8:
+                    for peer in ROOMS[room_id]["players"]:
+                        if peer != ws:
+                            await send_json(peer, {"type": "opponent_move", "index": idx})
 
-    async def cleanup_client(self, ws):
-        info = self.clients.pop(ws, None)
-        if not info:
-            return
+            elif msg_type == "rematch":
+                room_id = CLIENTS[ws].get("room_id")
+                if room_id and room_id in ROOMS:
+                    for peer in ROOMS[room_id]["players"]:
+                        await send_json(peer, {"type": "rematch_start"})
 
-        self.used_ids.discard(info["id"])
-        if ws in self.queue:
-            self.queue.remove(ws)
-
-        room_id = info.get("room_id")
-        if room_id and room_id in self.rooms:
-            room = self.rooms.pop(room_id)
-            for other_ws in room["players"]:
-                if other_ws is not ws and other_ws in self.clients:
-                    self.clients[other_ws]["room_id"] = None
-                    await self.send_json(other_ws, {"type": "opponent_left"})
-
-    async def handle_message(self, ws, raw_msg):
-        try:
-            data = json.loads(raw_msg)
-        except json.JSONDecodeError:
-            return
-
-        msg_type = data.get("type")
-        info = self.clients.get(ws)
-        if not info:
-            return
-
-        if msg_type == "find_match":
-            if info["room_id"] is None and ws not in self.queue:
-                self.queue.append(ws)
-                await self.send_json(ws, {"type": "queued"})
-                await self.try_matchmake()
-
-        elif msg_type == "cancel_match":
-            if ws in self.queue:
-                self.queue.remove(ws)
-                await self.send_json(ws, {"type": "match_cancelled"})
-
-        elif msg_type == "move":
-            idx = data.get("index")
-            room_id = info.get("room_id")
-            if not isinstance(idx, int) or idx < 0 or idx > 8 or not room_id:
-                return
-
-            room = self.rooms.get(room_id)
-            if not room or ws not in room["players"]:
-                return
-
-            for other_ws in room["players"]:
-                if other_ws is not ws:
-                    await self.send_json(other_ws, {
-                        "type": "opponent_move",
-                        "index": idx
-                    })
-
-        elif msg_type == "rematch":
-            room_id = info.get("room_id")
-            room = self.rooms.get(room_id)
-            if not room:
-                return
-            room["board"] = [" "] * 9
-            for p_ws in room["players"]:
-                await self.send_json(p_ws, {
-                    "type": "rematch_start",
-                    "starter": "X"
-                })
-
-    async def handler(self, ws):
-        player_id = self.generate_unique_id()
-        self.clients[ws] = {"id": player_id, "room_id": None}
-        await self.send_json(ws, {"type": "welcome", "player_id": player_id})
-
-        try:
-            async for message in ws:
-                await self.handle_message(ws, message)
-        finally:
-            await self.cleanup_client(ws)
+    finally:
+        cleanup_waiting(ws)
+        await cleanup_room(ws)
+        CLIENTS.pop(ws, None)
 
 
 async def main():
-    server = MatchmakingServer()
-    host = "0.0.0.0"
-    port = int(os.environ.get("PORT", 8765))
-    async with websockets.serve(server.handler, host, port):
-        await asyncio.Future()  # resta in ascolto ininterrottamente
+    port = int(os.environ.get("PORT", "8765"))
+    async with websockets.serve(handle_client, "0.0.0.0", port):
+        await asyncio.Future()
 
 
 if __name__ == "__main__":
