@@ -5,9 +5,13 @@ import random
 import uuid
 import websockets
 
-CLIENTS = {}       # ws -> dict(id, room_id)
-WAITING_QUEUE = [] # lista di ws in attesa di match
-ROOMS = {}         # room_id -> dict(players=[ws_x, ws_o])
+CLIENTS = {}        # ws -> dict(id, room_id)
+WAITING_QUEUE = []  # lista di ws in attesa di match
+ROOMS = {}          # room_id -> dict(players=[ws_x, ws_o])
+
+
+def log(msg):
+    print(f"[MATCHMAKER] {msg}", flush=True)
 
 
 def generate_player_id():
@@ -20,12 +24,14 @@ def generate_player_id():
 async def send_json(ws, payload):
     try:
         await ws.send(json.dumps(payload))
-    except Exception:
-        pass
+        return True
+    except Exception as exc:
+        log(f"Errore invio a {CLIENTS.get(ws, {}).get('id')}: {exc}")
+        return False
 
 
 def cleanup_waiting(ws):
-    if ws in WAITING_QUEUE:
+    while ws in WAITING_QUEUE:
         WAITING_QUEUE.remove(ws)
 
 
@@ -39,6 +45,7 @@ async def cleanup_room(ws):
         return
 
     room = ROOMS.pop(room_id)
+    log(f"Chiusura stanza {room_id}")
     for peer in room["players"]:
         if peer != ws and peer in CLIENTS:
             CLIENTS[peer]["room_id"] = None
@@ -46,16 +53,16 @@ async def cleanup_room(ws):
 
 
 async def try_matchmake():
-    # Pulisce eventuali socket chiusi dalla coda
-    WAITING_QUEUE[:] = [
-        ws for ws in WAITING_QUEUE
-        if ws in CLIENTS and getattr(ws, "open", True)
-    ]
+    # Togli eventuali client già usciti da CLIENTS
+    WAITING_QUEUE[:] = [ws for ws in WAITING_QUEUE if ws in CLIENTS]
+    log(f"Giocatori in coda: {len(WAITING_QUEUE)}")
 
     while len(WAITING_QUEUE) >= 2:
         ws1 = WAITING_QUEUE.pop(0)
         ws2 = WAITING_QUEUE.pop(0)
 
+        if ws1 not in CLIENTS or ws2 not in CLIENTS:
+            continue
         if CLIENTS[ws1].get("room_id") or CLIENTS[ws2].get("room_id"):
             continue
 
@@ -66,24 +73,29 @@ async def try_matchmake():
 
         p1_id = CLIENTS[ws1]["id"]
         p2_id = CLIENTS[ws2]["id"]
+        log(f"Match creato {room_id}: {p1_id} (X) vs {p2_id} (O)")
 
-        await send_json(ws1, {
+        ok1 = await send_json(ws1, {
             "type": "match_found",
             "room_id": room_id,
             "symbol": "X",
             "opponent_id": p2_id,
         })
-        await send_json(ws2, {
+        ok2 = await send_json(ws2, {
             "type": "match_found",
             "room_id": room_id,
             "symbol": "O",
             "opponent_id": p1_id,
         })
 
+        if not ok1 or not ok2:
+            await cleanup_room(ws1)
+
 
 async def handle_client(ws):
     player_id = generate_player_id()
     CLIENTS[ws] = {"id": player_id, "room_id": None}
+    log(f"Connesso {player_id} (totale connessi: {len(CLIENTS)})")
     await send_json(ws, {"type": "welcome", "player_id": player_id})
 
     try:
@@ -94,6 +106,7 @@ async def handle_client(ws):
                 continue
 
             msg_type = data.get("type")
+            log(f"Ricevuto da {player_id}: {msg_type}")
 
             if msg_type == "find_match":
                 await cleanup_room(ws)
@@ -116,14 +129,18 @@ async def handle_client(ws):
                     for peer in ROOMS[room_id]["players"]:
                         await send_json(peer, {"type": "rematch_start"})
 
+    except websockets.exceptions.ConnectionClosed as exc:
+        log(f"Connessione chiusa per {player_id}: {exc}")
     finally:
         cleanup_waiting(ws)
         await cleanup_room(ws)
         CLIENTS.pop(ws, None)
+        log(f"Disconnesso {player_id} (rimasti: {len(CLIENTS)})")
 
 
 async def main():
     port = int(os.environ.get("PORT", "8765"))
+    log(f"Avvio server WebSocket su 0.0.0.0:{port}")
     async with websockets.serve(handle_client, "0.0.0.0", port):
         await asyncio.Future()
 
